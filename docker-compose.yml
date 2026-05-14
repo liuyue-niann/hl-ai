@@ -1,0 +1,6 @@
+services:
+  fire-touch:
+    build: .
+    ports:
+      - "18888:80"
+    restart: unless-stopped

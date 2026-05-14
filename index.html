@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Fire Touch Simulation</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #000;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none;
+    user-select: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  #stage {
+    position: fixed; top: 0; left: 0;
+    width: 100%; height: 100%;
+    display: block;
+  }
+  #ui {
+    position: fixed; top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+  }
+  #status {
+    color: #fff;
+    font-size: 20px;
+    font-weight: bold;
+    text-shadow: 0 0 20px rgba(255,100,0,0.8);
+    opacity: 0;
+    transition: opacity 0.5s;
+    text-align: center;
+    padding: 0 20px;
+  }
+  #status.visible { opacity: 1; }
+  #progress {
+    position: fixed; bottom: 60px; left: 50%;
+    transform: translateX(-50%);
+    color: #fff;
+    font-size: 14px;
+    padding: 8px 20px;
+    border-radius: 20px;
+    background: rgba(0,0,0,0.5);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    z-index: 10;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+  #progress.visible { opacity: 1; }
+  #hint {
+    position: fixed; bottom: 120px; left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.7);
+    font-size: 14px;
+    z-index: 10;
+    pointer-events: none;
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.4; }
+    50% { opacity: 1; }
+  }
+</style>
+</head>
+<body>
+
+<canvas id="stage"></canvas>
+
+<div id="ui">
+  <div id="status"></div>
+</div>
+<div id="progress"></div>
+<div id="hint"></div>
+
+<script>
+(function() {
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const progressEl = document.getElementById('progress');
+  const hintEl = document.getElementById('hint');
+
+  let W, H;
+
+  // ── 状态机 ──────────────────────────
+  const STATE = { IDLE: 'idle', IGNITION: 'ignition', FULL_FIRE: 'full_fire', EXTINGUISHING: 'extinguishing', EXTINGUISHED: 'extinguished' };
+  let state = STATE.IDLE;
+  let fireIntensity = 0;
+  let targetIntensity = 0;
+  let globalTime = 0;
+  let _fireStarted = false;
+
+  // ── 性能自适应 ──────────────────────
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let isLowEnd = false;
+
+  function updatePerfLevel() {
+    isLowEnd = W < 400 || (navigator.hardwareConcurrency && navigator.hardwareConcurrency < 4);
+  }
+
+  function maxFire() { return isLowEnd ? 80 : 150; }
+  function maxSparks() { return isLowEnd ? 30 : 60; }
+  const MAX_WATER = 200;
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.scale(dpr, dpr);
+    updatePerfLevel();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ── 粒子系统 ────────────────────────
+  const fireParticles = [];
+  const sparkParticles = [];
+  const waterParticles = [];
+
+  class FireParticle {
+    constructor(x, y) {
+      this.reset(x, y);
+    }
+    reset(x, y) {
+      this.x = x !== undefined ? x : Math.random() * W;
+      this.y = y !== undefined ? y : H + Math.random() * 20;
+      this.baseX = this.x;
+      this.vx = (Math.random() - 0.5) * 0.6;
+      this.vy = -(1.5 + Math.random() * 3.5);
+      this.life = 1;
+      this.decay = 0.003 + Math.random() * 0.012;
+      this.size = 20 + Math.random() * 60;
+      this.hue = Math.random() < 0.7 ? 10 + Math.random() * 25 : 25 + Math.random() * 15;
+      this.alpha = 0.3 + Math.random() * 0.5;
+      this.wobble = Math.random() * Math.PI * 2;
+      this.wobbleSpeed = 0.02 + Math.random() * 0.06;
+    }
+    update() {
+      this.y += this.vy;
+      this.wobble += this.wobbleSpeed;
+      this.x = this.baseX + Math.sin(this.wobble) * 2;
+      this.life -= this.decay;
+      this.size *= 0.998;
+      this.vy -= 0.002;
+    }
+    draw(ctx) {
+      const a = this.alpha * this.life * (fireIntensity / 100);
+      if (a <= 0) return;
+      const r = this.size * 0.5;
+      const grad = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, r);
+      grad.addColorStop(0, `hsla(${this.hue}, 100%, 70%, ${a})`);
+      grad.addColorStop(0.4, `hsla(${this.hue}, 100%, 55%, ${a * 0.7})`);
+      grad.addColorStop(0.7, `hsla(${this.hue}, 90%, 30%, ${a * 0.2})`);
+      grad.addColorStop(1, 'transparent');
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+  }
+
+  class SparkParticle {
+    constructor(x, y) {
+      this.reset(x, y);
+    }
+    reset(x, y) {
+      this.x = x || Math.random() * W;
+      this.y = y || H * 0.3 + Math.random() * H * 0.5;
+      this.vx = (Math.random() - 0.5) * 1.5;
+      this.vy = -(2 + Math.random() * 5);
+      this.life = 1;
+      this.decay = 0.01 + Math.random() * 0.03;
+      this.size = 1.5 + Math.random() * 3;
+      this.gravity = 0.02;
+    }
+    update() {
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vy += this.gravity;
+      this.life -= this.decay;
+    }
+    draw(ctx) {
+      const a = this.life * (fireIntensity / 100);
+      if (a <= 0) return;
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(35, 100%, ${70 + this.life * 30}%, ${a})`;
+      ctx.fill();
+    }
+  }
+
+  class WaterParticle {
+    constructor(x, y, burst) {
+      this.x = x;
+      this.y = y;
+      const angle = Math.random() * Math.PI * 2;
+      const speed = burst ? (3 + Math.random() * 9) : (2 + Math.random() * 5);
+      this.vx = Math.cos(angle) * speed;
+      this.vy = Math.sin(angle) * speed - (burst ? 6 : 2);
+      this.life = 1;
+      this.decay = burst ? (0.008 + Math.random() * 0.015) : (0.015 + Math.random() * 0.03);
+      this.size = burst ? (5 + Math.random() * 16) : (3 + Math.random() * 8);
+      this.gravity = 0.05;
+      this.burst = burst;
+    }
+    update() {
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vy += this.gravity;
+      this.vx *= 0.99;
+      this.life -= this.decay;
+    }
+    draw(ctx) {
+      const a = this.life * (this.burst ? 0.85 : 0.7);
+      if (a <= 0) return;
+      const r = this.size;
+      const grad = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, r);
+      grad.addColorStop(0, `rgba(255,255,255,${a})`);
+      grad.addColorStop(0.3, `rgba(200,230,255,${a * 0.7})`);
+      grad.addColorStop(0.6, `rgba(150,200,240,${a * 0.35})`);
+      grad.addColorStop(1, 'transparent');
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+  }
+
+  // ── 背景热浪光效 ────────────────────
+  function drawHeatGlow() {
+    if (fireIntensity <= 0) return;
+    const alpha = fireIntensity / 100;
+
+    // 底部光晕
+    const glowH = H * 0.6 * alpha;
+    const glowGrad = ctx.createLinearGradient(0, H, 0, H - glowH);
+    glowGrad.addColorStop(0, `rgba(255, 80, 0, ${alpha * 0.6})`);
+    glowGrad.addColorStop(0.4, `rgba(255, 40, 0, ${alpha * 0.3})`);
+    glowGrad.addColorStop(0.7, `rgba(255, 20, 0, ${alpha * 0.1})`);
+    glowGrad.addColorStop(1, 'transparent');
+    ctx.fillStyle = glowGrad;
+    ctx.fillRect(0, H - glowH, W, glowH);
+
+    // 顶部热浪
+    const topGlowH = H * 0.3 * alpha;
+    const topGrad = ctx.createLinearGradient(0, 0, 0, topGlowH);
+    topGrad.addColorStop(0, `rgba(255, 50, 0, ${alpha * 0.15})`);
+    topGrad.addColorStop(1, 'transparent');
+    ctx.fillStyle = topGrad;
+    ctx.fillRect(0, 0, W, topGlowH);
+  }
+
+  // ── 屏幕震动效果 ────────────────────
+  function getShakeOffset() {
+    if (fireIntensity < 50) return { x: 0, y: 0 };
+    const intensity = (fireIntensity - 50) / 50;
+    const amount = intensity * 3;
+    return {
+      x: (Math.random() - 0.5) * amount,
+      y: (Math.random() - 0.5) * amount
+    };
+  }
+
+  // ── 触摸交互处理 ────────────────────
+  const touches = new Map();
+
+  function handleStart(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches || [{ identifier: 'mouse', clientX: e.clientX, clientY: e.clientY }]) {
+      const pos = { x: t.clientX, y: t.clientY, active: true };
+      touches.set(t.identifier !== undefined ? t.identifier : 'mouse', pos);
+      // 每次点击触发灭火爆发
+      if (state === STATE.FULL_FIRE || state === STATE.IGNITION) {
+        burstExtinguish(t.clientX, t.clientY);
+      }
+    }
+    if (state === STATE.IDLE) {
+      startIgnition();
+    }
+  }
+
+  function handleMove(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches || []) {
+      const existing = touches.get(t.identifier);
+      if (existing) {
+        existing.x = t.clientX;
+        existing.y = t.clientY;
+      }
+    }
+  }
+
+  function handleEnd(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches || [{ identifier: 'mouse' }]) {
+      touches.delete(t.identifier !== undefined ? t.identifier : 'mouse');
+    }
+  }
+
+  canvas.addEventListener('touchstart', handleStart, { passive: false });
+  canvas.addEventListener('touchmove', handleMove, { passive: false });
+  canvas.addEventListener('touchend', handleEnd, { passive: false });
+  canvas.addEventListener('touchcancel', handleEnd, { passive: false });
+  canvas.addEventListener('mousedown', handleStart);
+  canvas.addEventListener('mousemove', (e) => {
+    if (touches.has('mouse')) {
+      const t = touches.get('mouse');
+      t.x = e.clientX;
+      t.y = e.clientY;
+    }
+  });
+  canvas.addEventListener('mouseup', handleEnd);
+  canvas.addEventListener('mouseleave', handleEnd);
+
+  // ── 状态机逻辑 ──────────────────────
+  function startIgnition() {
+    if (state === STATE.IGNITION || state === STATE.FULL_FIRE) return;
+    state = STATE.IGNITION;
+    targetIntensity = 100;
+    statusEl.textContent = '屏幕起火中...';
+    statusEl.className = 'visible';
+    hintEl.textContent = '';
+  }
+
+  function updateState() {
+    switch (state) {
+      case STATE.IDLE:
+        targetIntensity = 0;
+        break;
+      case STATE.IGNITION:
+        targetIntensity = Math.min(100, targetIntensity + 0.15);
+        if (fireIntensity >= 99) {
+          state = STATE.FULL_FIRE;
+          statusEl.textContent = '屏幕正在燃烧！';
+          hintEl.textContent = '👆 点击或滑动屏幕灭火';
+        }
+        break;
+      case STATE.FULL_FIRE:
+        targetIntensity = 100;
+        hintEl.textContent = '👆 点击或滑动屏幕灭火';
+        break;
+      case STATE.EXTINGUISHING:
+        targetIntensity = Math.max(0, targetIntensity - 0.4);
+        if (fireIntensity <= 0.5) {
+          state = STATE.EXTINGUISHED;
+          fireIntensity = 0;
+          targetIntensity = 0;
+          onExtinguished();
+        }
+        break;
+      case STATE.EXTINGUISHED:
+        targetIntensity = 0;
+        break;
+    }
+
+    const speed = state === STATE.EXTINGUISHING ? 0.15 : 0.04;
+    fireIntensity += (targetIntensity - fireIntensity) * speed;
+    const pct = Math.round(fireIntensity);
+
+    // UI 更新
+    if (state === STATE.FULL_FIRE || state === STATE.EXTINGUISHING) {
+      progressEl.textContent = `🔥 火焰强度: ${pct}%`;
+      progressEl.className = 'visible';
+    } else if (state === STATE.EXTINGUISHED) {
+      progressEl.className = '';
+    }
+    if (state === STATE.IGNITION || state === STATE.FULL_FIRE) {
+      statusEl.className = 'visible';
+    }
+
+    // 事件回调
+    const api = window.FireSim;
+    if (!api) return;
+    if (state === STATE.IGNITION && pct > 1 && !_fireStarted) {
+      _fireStarted = true;
+      if (api.onFireStart) api.onFireStart();
+    }
+    if (state === STATE.IDLE) {
+      _fireStarted = false;
+    }
+    if (api.onFireProgress && (state === STATE.IGNITION || state === STATE.FULL_FIRE)) {
+      api.onFireProgress(pct);
+    }
+    if (api.onExtinguishProgress && state === STATE.EXTINGUISHING) {
+      api.onExtinguishProgress(pct);
+    }
+  }
+
+  function onExtinguished() {
+    statusEl.textContent = '🔥 火焰已熄灭！';
+    statusEl.className = 'visible';
+    hintEl.textContent = '';
+    progressEl.className = '';
+    const api = window.FireSim;
+    if (api && api.onFireExtinguished) api.onFireExtinguished();
+    setTimeout(() => {
+      statusEl.className = '';
+      state = STATE.IDLE;
+      targetIntensity = 0;
+    }, 2500);
+  }
+
+  // ── 点击灭火爆发 ────────────────────
+  function burstExtinguish(x, y) {
+    // 削减 10%-20% 火焰强度
+    const burst = 10 + Math.random() * 10;
+    targetIntensity = Math.max(0, targetIntensity - burst);
+
+    // 切换到灭火状态
+    if (state === STATE.FULL_FIRE) {
+      state = STATE.EXTINGUISHING;
+      targetIntensity = Math.min(targetIntensity, fireIntensity - burst);
+      statusEl.textContent = '正在灭火...';
+      hintEl.textContent = '';
+    }
+
+    // 大量水雾爆发
+    const burstCount = isLowEnd ? 15 : 25;
+    for (let i = 0; i < burstCount; i++) {
+      if (waterParticles.length < MAX_WATER) {
+        waterParticles.push(new WaterParticle(x, y, true));
+      }
+    }
+
+    // 消灭范围内的火焰粒子
+    const radius = 100;
+    for (const fp of fireParticles) {
+      const dx = fp.x - x;
+      const dy = fp.y - y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < radius) {
+        fp.life -= 0.5 * (1 - dist / radius);
+      }
+    }
+    for (const sp of sparkParticles) {
+      const dx = sp.x - x;
+      const dy = sp.y - y;
+      if (Math.sqrt(dx * dx + dy * dy) < radius) {
+        sp.life -= 0.6;
+      }
+    }
+  }
+
+  // ── 滑动持续灭火逻辑 ────────────────
+  function processExtinguish() {
+    if (state !== STATE.FULL_FIRE && state !== STATE.IGNITION && state !== STATE.EXTINGUISHING) return;
+
+    let anyActive = false;
+    for (const [, t] of touches) {
+      if (!t.active) continue;
+      anyActive = true;
+
+      // 持续生成水雾粒子（比爆发少）
+      const count = isLowEnd ? 2 : 4;
+      for (let i = 0; i < count; i++) {
+        if (waterParticles.length < MAX_WATER) {
+          waterParticles.push(new WaterParticle(t.x, t.y, false));
+        }
+      }
+
+      // 持续削弱火焰
+      const radius = 70;
+      for (const fp of fireParticles) {
+        const dx = fp.x - t.x;
+        const dy = fp.y - t.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < radius) {
+          fp.life -= 0.02 * (1 - dist / radius);
+        }
+      }
+      for (const sp of sparkParticles) {
+        const dx = sp.x - t.x;
+        const dy = sp.y - t.y;
+        if (Math.sqrt(dx * dx + dy * dy) < radius) {
+          sp.life -= 0.04;
+        }
+      }
+    }
+
+    if (anyActive && state === STATE.FULL_FIRE) {
+      state = STATE.EXTINGUISHING;
+      targetIntensity = fireIntensity;
+      statusEl.textContent = '正在灭火...';
+      hintEl.textContent = '';
+    }
+
+    // 滑动持续降低强度（比点击爆发慢）
+    if (anyActive && state === STATE.EXTINGUISHING) {
+      targetIntensity = Math.max(0, targetIntensity - 0.8);
+    }
+  }
+
+  // ── 生成火焰粒子 ────────────────────
+  function spawnFire() {
+    if (fireIntensity <= 0) return;
+    const count = Math.floor((fireIntensity / 100) * (isLowEnd ? 3 : 6));
+    for (let i = 0; i < count; i++) {
+      if (fireParticles.length < maxFire()) {
+        const x = Math.random() * W;
+        const y = H - Math.random() * H * 0.2 * (fireIntensity / 100);
+        fireParticles.push(new FireParticle(x, y));
+      }
+    }
+
+    // 火星
+    const sparkCount = Math.floor((fireIntensity / 100) * (isLowEnd ? 1 : 2));
+    for (let i = 0; i < sparkCount; i++) {
+      if (sparkParticles.length < maxSparks()) {
+        sparkParticles.push(new SparkParticle());
+      }
+    }
+  }
+
+  // ── 主渲染循环 ──────────────────────
+  function update() {
+    globalTime++;
+
+    updateState();
+    spawnFire();
+    processExtinguish();
+
+    // 更新粒子
+    for (let i = fireParticles.length - 1; i >= 0; i--) {
+      fireParticles[i].update();
+      if (fireParticles[i].life <= 0 || fireParticles[i].y < -100) {
+        fireParticles[i].reset();
+      }
+    }
+    for (let i = sparkParticles.length - 1; i >= 0; i--) {
+      sparkParticles[i].update();
+      if (sparkParticles[i].life <= 0 || sparkParticles[i].y < -50 || sparkParticles[i].y > H + 50) {
+        sparkParticles.splice(i, 1);
+      }
+    }
+    for (let i = waterParticles.length - 1; i >= 0; i--) {
+      waterParticles[i].update();
+      if (waterParticles[i].life <= 0) {
+        waterParticles.splice(i, 1);
+      }
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+
+    const shake = getShakeOffset();
+    ctx.save();
+    ctx.translate(shake.x, shake.y);
+
+    // 1. 底层热浪光晕
+    drawHeatGlow();
+
+    // 2. 中层火焰主体
+    for (const p of fireParticles) p.draw(ctx);
+
+    // 3. 上层火星
+    for (const p of sparkParticles) p.draw(ctx);
+
+    // 4. 水雾粒子（不受震动影响）
+    ctx.restore();
+    for (const p of waterParticles) p.draw(ctx);
+
+    // 5. 屏幕红色叠加层
+    if (fireIntensity > 0) {
+      const overlayAlpha = fireIntensity / 100 * 0.25;
+      ctx.fillStyle = `rgba(255, 30, 0, ${overlayAlpha})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // 6. 冷却区域（灭火中）
+    if (state === STATE.EXTINGUISHING) {
+      const coolAlpha = (1 - fireIntensity / 100) * 0.15;
+      if (coolAlpha > 0) {
+        ctx.fillStyle = `rgba(100, 150, 200, ${coolAlpha})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
+  }
+
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ── 启动 ────────────────────────────
+  function init() {
+    resize();
+    hintEl.textContent = '👆 点击屏幕开始';
+    setTimeout(() => {
+      if (state === STATE.IDLE) startIgnition();
+    }, 2000);
+    loop();
+  }
+
+  // ── 暴露回调接口 ────────────────────
+  window.FireSim = {
+    onFireStart: null,
+    onFireProgress: null,
+    onExtinguishProgress: null,
+    onFireExtinguished: null,
+    onUserTouch: null,
+    getState: function() { return state; },
+    getFireIntensity: function() { return fireIntensity; },
+    startFire: function() { if (state === STATE.IDLE || state === STATE.EXTINGUISHED) startIgnition(); },
+    forceExtinguish: function() { state = STATE.EXTINGUISHING; targetIntensity = fireIntensity; }
+  };
+
+  init();
+})();
+</script>
+</body>
+</html>
